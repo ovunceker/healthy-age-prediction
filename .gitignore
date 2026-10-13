@@ -220,5 +220,6 @@ data/raw/
 data/processed/
 *.dat
 *.hea
+*.npz
 __pycache__/
 .ipynb_checkpoints/
