@@ -1,0 +1,6 @@
+numpy>=1.26,<3
+scipy>=1.11
+wfdb>=4
+neurokit2>=0.2
+# Optional for SubjectDataset tensors:
+# torch>=2
