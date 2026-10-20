@@ -1,0 +1,84 @@
+"""Load Part 1 ECG/BP beats without putting demographic labels in training data."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+
+
+def _restore(z, channel: str) -> np.ndarray:
+    values = z[channel].astype(np.float32)
+    if channel == "ecg":
+        values = values * np.where(z["ecg_flip"], -1.0, 1.0)[:, None]
+    return values * z[f"{channel}_std"][:, None] + z[f"{channel}_mean"][:, None]
+
+
+def load_subject(subject_id: str, processed_dir: Path | str = HERE / "processed",
+                 *, normalized: bool = True, bp_policy: str = "mask") -> dict:
+    """Return aligned (N,2,650) signals, valid-channel mask and identifiers.
+
+    bp_policy='mask' marks beats whose reconstructed BP is implausible while
+    retaining their ECG. 'all' does not apply the plausibility screen.
+    Labels are intentionally absent; join by subject_id for post-training probes.
+    """
+    if bp_policy not in ("mask", "all"):
+        raise ValueError("bp_policy must be 'mask' or 'all'")
+    sid = str(subject_id).zfill(4)
+    with np.load(Path(processed_dir) / f"{sid}.npz", allow_pickle=False) as z:
+        required = {"ecg", "bp", "rpeak_idx", "ecg_mean", "ecg_std",
+                    "bp_mean", "bp_std", "ecg_flip"}
+        missing = required - set(z.files)
+        if missing:
+            raise ValueError(f"{sid}: missing NPZ arrays {sorted(missing)}")
+        ecg = z["ecg"].astype(np.float32)
+        bp = z["bp"].astype(np.float32)
+        if ecg.ndim != 2 or bp.shape != ecg.shape:
+            raise ValueError(f"{sid}: ECG/BP shapes differ: {ecg.shape}, {bp.shape}")
+        bp_raw = _restore(z, "bp")
+        if not normalized:
+            ecg = _restore(z, "ecg")
+            bp = bp_raw
+        rpeaks = z["rpeak_idx"].astype(np.int64)
+    signals = np.stack((ecg, bp), axis=1)
+    finite = np.isfinite(signals).all(axis=2)
+    valid = finite.copy()
+    if bp_policy == "mask":
+        # Conservative technical screen, not a clinical blood-pressure label.
+        low = np.min(bp_raw, axis=1)
+        high = np.max(bp_raw, axis=1)
+        valid[:, 1] &= (low >= 20) & (high <= 250) & ((high - low) >= 5)
+    signals[~np.isfinite(signals)] = 0.0
+    return {"signals": signals, "channel_mask": valid,
+            "rpeak_idx": rpeaks, "subject_id": sid}
+
+
+class SubjectDataset:
+    """One item per person; supports variable numbers of beats per person."""
+
+    def __init__(self, split: str, splits_path: Path | str = HERE / "processed" / "splits.json",
+                 processed_dir: Path | str | None = None, bp_policy: str = "mask"):
+        splits_path = Path(splits_path)
+        spec = json.loads(splits_path.read_text())
+        if split not in ("train", "val", "test"):
+            raise ValueError("split must be train, val or test")
+        self.ids = spec["splits"][split]
+        self.processed_dir = Path(processed_dir) if processed_dir else splits_path.parent
+        self.bp_policy = bp_policy
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __getitem__(self, index: int) -> dict:
+        item = load_subject(self.ids[index], self.processed_dir, bp_policy=self.bp_policy)
+        try:
+            import torch
+        except ImportError as exc:
+            raise ImportError("Install PyTorch to return ready-to-use tensors") from exc
+        return {"signals": torch.from_numpy(item["signals"]),
+                "channel_mask": torch.from_numpy(item["channel_mask"]),
+                "rpeak_idx": torch.from_numpy(item["rpeak_idx"]),
+                "subject_id": item["subject_id"],
+                "subject_index": index}
