@@ -17,7 +17,8 @@ def _restore(z, channel: str) -> np.ndarray:
 
 
 def load_subject(subject_id: str, processed_dir: Path | str = HERE / "processed",
-                 *, normalized: bool = True, bp_policy: str = "mask") -> dict:
+                 *, normalized: bool = True, bp_policy: str = "mask",
+                 mask_dir: Path | str | None = None) -> dict:
     """Return aligned (N,2,650) signals, valid-channel mask and identifiers.
 
     bp_policy='mask' marks beats whose reconstructed BP is implausible while
@@ -26,6 +27,8 @@ def load_subject(subject_id: str, processed_dir: Path | str = HERE / "processed"
     """
     if bp_policy not in ("mask", "all"):
         raise ValueError("bp_policy must be 'mask' or 'all'")
+    if mask_dir is not None and bp_policy != "mask":
+        raise ValueError("Saved masks use bp_policy='mask'")
     sid = str(subject_id).zfill(4)
     with np.load(Path(processed_dir) / f"{sid}.npz", allow_pickle=False) as z:
         required = {"ecg", "bp", "rpeak_idx", "ecg_mean", "ecg_std",
@@ -50,6 +53,13 @@ def load_subject(subject_id: str, processed_dir: Path | str = HERE / "processed"
         low = np.min(bp_raw, axis=1)
         high = np.max(bp_raw, axis=1)
         valid[:, 1] &= (low >= 20) & (high <= 250) & ((high - low) >= 5)
+    if mask_dir is not None:
+        saved = np.load(Path(mask_dir) / f"{sid}.npy", allow_pickle=False)
+        if saved.dtype != np.bool_ or saved.shape != valid.shape:
+            raise ValueError(f"{sid}: saved channel mask must be bool with shape {valid.shape}")
+        if not np.array_equal(saved, valid):
+            raise ValueError(f"{sid}: saved channel mask differs from current data/QC rule")
+        valid = saved
     signals[~np.isfinite(signals)] = 0.0
     return {"signals": signals, "channel_mask": valid,
             "rpeak_idx": rpeaks, "subject_id": sid}
@@ -59,7 +69,8 @@ class SubjectDataset:
     """One item per person; supports variable numbers of beats per person."""
 
     def __init__(self, split: str, splits_path: Path | str = HERE / "processed" / "splits.json",
-                 processed_dir: Path | str | None = None, bp_policy: str = "mask"):
+                 processed_dir: Path | str | None = None, bp_policy: str = "mask",
+                 mask_dir: Path | str | None = None):
         splits_path = Path(splits_path)
         spec = json.loads(splits_path.read_text())
         if split not in ("train", "val", "test"):
@@ -67,12 +78,14 @@ class SubjectDataset:
         self.ids = spec["splits"][split]
         self.processed_dir = Path(processed_dir) if processed_dir else splits_path.parent
         self.bp_policy = bp_policy
+        self.mask_dir = mask_dir
 
     def __len__(self) -> int:
         return len(self.ids)
 
     def __getitem__(self, index: int) -> dict:
-        item = load_subject(self.ids[index], self.processed_dir, bp_policy=self.bp_policy)
+        item = load_subject(self.ids[index], self.processed_dir,
+                            bp_policy=self.bp_policy, mask_dir=self.mask_dir)
         try:
             import torch
         except ImportError as exc:
