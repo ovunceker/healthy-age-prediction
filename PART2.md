@@ -15,8 +15,15 @@ This writes `data/processed/splits.json`. It splits by **subject ID** (70/15/15
 target, with small device/age strata kept in train). A subject's beats can
 appear in only one split. The split seed is 42 by default. The script refuses
 to create a split when a manifest subject marked `ok` lacks an NPZ file.
-Missing age groups are retained in their own stratum. Age is used only to
-balance the split; it is never returned as a training target.
+The script first reproduces the full device/age-stratified split, then assigns
+all 25 subjects with a missing `Age_group` to training. The 1,095 age-labeled
+subjects keep their original split membership. The resulting split has
+**788 train / 166 validation / 166 test** subjects. Validation and test contain
+only age-labeled subjects.
+Run `python data/make_splits.py --include-missing-age --output
+data/processed/splits_all_subjects.json` to reproduce the original 780/170/170
+split. Age is used for split eligibility and balance; it is never returned
+as a training target.
 
 ## Load tensors
 
@@ -31,6 +38,13 @@ person = train[0]
 # person["subject_id"]: zero-padded ID
 ```
 
+To save masks as separate files, run `python data/export_channel_masks.py`.
+This creates `data/processed/channel_masks/####.npy`, one boolean
+`(n_beats, 2)` array per included subject, plus an `index.json` summary.
+Pass `mask_dir="data/processed/channel_masks"` to `SubjectDataset` to read
+the saved masks. The loader checks each saved mask against the current data
+and QC rule, so stale files raise an error.
+
 Channel order is ECG, then NIBP. The BP mask uses a conservative technical
 range screen on recovered raw values; an invalid BP beat still retains its
 ECG. Multiply the reconstruction loss by `channel_mask` so invalid BP is not
@@ -43,8 +57,11 @@ split JSON remain local until their size and sharing policy are confirmed.
 
 ## Current local run
 
-The desktop full run yielded 1,120 processed subjects and 1,091,988 beats.
-The fixed split contains 780 train, 170 validation and 170 test subjects. An audit is in
+The desktop full run yielded 1,120 processed subjects and 1,091,988 beats.The full fixed
+split had 780 train, 170 validation and 170 test subjects, including 17, 4,
+and 4 subjects without age labels, respectively. The current split moves the
+eight unknown-age validation/test subjects to training. An audit of the
+current split is in
 `data/processed/part2_audit.json`: all loaded ECG beats pass the finite check;
 1,023,007 of 1,091,988 BP beats pass the conservative BP range screen. There
 are 65 subjects for whom fewer than half the BP beats pass. This warrants
