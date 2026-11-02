@@ -42,8 +42,8 @@ def make_splits(manifest: Path, output: Path, seed: int = 42,
             continue
         if not (manifest.parent / f"{sid}.npz").is_file():
             raise FileNotFoundError(f"Manifest lists {sid} as processed, but its NPZ is missing")
-        # First reproduce the full subject split, then remove missing-age IDs.
-        # Filtering afterwards preserves membership in the existing split.
+        # First reproduce the full subject split. Unknown-age subjects are
+        # assigned to train afterwards so labeled subjects keep their splits.
         age = (metadata.get(sid, {}).get("Age_group", "") or "").strip()
         age = age if age and age.lower() != "nan" else "unknown"
         age_by_id[sid] = age
@@ -68,12 +68,18 @@ def make_splits(manifest: Path, output: Path, seed: int = 42,
         splits["train"].extend(ids[n_test+n_val:].tolist())
     for ids in splits.values():
         ids.sort()
-    excluded_missing_age_counts = {key: 0 for key in splits}
+    missing_age_initial_counts = {
+        key: sum(age_by_id[sid] == "unknown" for sid in ids)
+        for key, ids in splits.items()
+    }
     if not include_missing_age:
-        for key, ids in splits.items():
-            kept = [sid for sid in ids if age_by_id[sid] != "unknown"]
-            excluded_missing_age_counts[key] = len(ids) - len(kept)
-            splits[key] = kept
+        moved_to_train = []
+        for key in ("val", "test"):
+            moved_to_train.extend(sid for sid in splits[key]
+                                  if age_by_id[sid] == "unknown")
+            splits[key] = [sid for sid in splits[key]
+                           if age_by_id[sid] != "unknown"]
+        splits["train"] = sorted(splits["train"] + moved_to_train)
     all_ids = sum(splits.values(), [])
     if len(all_ids) != len(set(all_ids)):
         raise AssertionError("Subject leakage between splits")
@@ -87,9 +93,14 @@ def make_splits(manifest: Path, output: Path, seed: int = 42,
         "seed": seed,
         "unit": "subject",
         "stratified_by": ["device", "Age_group"],
-        "age_filter": "Age_group present" if not include_missing_age else "none",
+        "missing_age_policy": ("train_only" if not include_missing_age
+                               else "original_stratified_split"),
         "excluded_status_counts": dict(dropped),
-        "excluded_missing_age_counts": excluded_missing_age_counts,
+        "missing_age_initial_counts": missing_age_initial_counts,
+        "missing_age_final_counts": {
+            key: sum(age_by_id[sid] == "unknown" for sid in ids)
+            for key, ids in splits.items()
+        },
         "counts": {key: len(value) for key, value in splits.items()},
         "splits": splits,
     }
@@ -105,7 +116,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--subject-info", type=Path, default=None)
     parser.add_argument("--include-missing-age", action="store_true",
-                        help="Reproduce the full split, including unknown-age subjects")
+                        help="Reproduce the original split with unknown-age subjects in every subset")
     args = parser.parse_args()
     result = make_splits(args.manifest, args.output, args.seed, args.subject_info,
                          args.include_missing_age)
