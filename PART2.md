@@ -28,7 +28,8 @@ as a training target.
 ## Load tensors
 
 ```python
-from data.beat_dataset import SubjectDataset
+from torch.utils.data import DataLoader
+from data.beat_dataset import SubjectDataset, collate_subjects
 
 train = SubjectDataset("train")
 person = train[0]
@@ -36,9 +37,23 @@ person = train[0]
 # person["channel_mask"]: bool Torch tensor, (n_beats, 2)
 # person["subject_index"]: integer index for a per-person latent code table
 # person["subject_id"]: zero-padded ID
+
+loader = DataLoader(train, batch_size=4, shuffle=True,
+                    collate_fn=collate_subjects)
+batch = next(iter(loader))
+# batch["signals"]: (batch_size, max_beats, 2, 650)
+# batch["channel_mask"]: (batch_size, max_beats, 2); padded beats are False
+# batch["beat_mask"]: (batch_size, max_beats); True only for real beats
+# batch["lengths"]: number of real beats per subject
+# batch["rpeak_idx"]: padded with -1
 ```
 
-To save masks as separate files, run `python data/export_channel_masks.py`.
+Use `beat_mask` for beat-level operations such as attention or averaging.
+Use `channel_mask` to exclude invalid channels and padded beats from losses.
+
+To save masks as separate files, run `python -m data.export_channel_masks`
+from the repository root. The direct script command
+`python data/export_channel_masks.py` also works.
 This creates `data/processed/channel_masks/####.npy`, one boolean
 `(n_beats, 2)` array per included subject, plus an `index.json` summary.
 Pass `mask_dir="data/processed/channel_masks"` to `SubjectDataset` to read
