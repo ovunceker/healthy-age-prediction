@@ -95,3 +95,29 @@ class SubjectDataset:
                 "rpeak_idx": torch.from_numpy(item["rpeak_idx"]),
                 "subject_id": item["subject_id"],
                 "subject_index": index}
+
+
+def collate_subjects(batch: list[dict]) -> dict:
+    """Pad variable-length subjects for a PyTorch DataLoader batch.
+
+    Padding is zero for signals, False for channel_mask, and -1 for
+    rpeak_idx. beat_mask identifies real beats; lengths records their counts.
+    """
+    if not batch:
+        raise ValueError("Cannot collate an empty batch")
+    import torch
+    from torch.nn.utils.rnn import pad_sequence
+
+    signals = pad_sequence([item["signals"] for item in batch], batch_first=True)
+    channel_mask = pad_sequence([item["channel_mask"] for item in batch],
+                                batch_first=True, padding_value=False)
+    rpeak_idx = pad_sequence([item["rpeak_idx"] for item in batch],
+                             batch_first=True, padding_value=-1)
+    lengths = torch.tensor([item["signals"].shape[0] for item in batch],
+                           dtype=torch.long)
+    beat_mask = torch.arange(signals.shape[1]).unsqueeze(0) < lengths.unsqueeze(1)
+    return {"signals": signals, "channel_mask": channel_mask,
+            "rpeak_idx": rpeak_idx, "beat_mask": beat_mask, "lengths": lengths,
+            "subject_id": [item["subject_id"] for item in batch],
+            "subject_index": torch.tensor([item["subject_index"] for item in batch],
+                                          dtype=torch.long)}

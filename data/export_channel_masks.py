@@ -8,7 +8,10 @@ from pathlib import Path
 
 import numpy as np
 
-from beat_dataset import HERE, load_subject
+if __package__:
+    from .beat_dataset import HERE, load_subject
+else:
+    from beat_dataset import HERE, load_subject
 
 
 def export_masks(splits_path: Path, processed_dir: Path, output_dir: Path) -> dict:
