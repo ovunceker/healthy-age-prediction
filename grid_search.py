@@ -47,14 +47,14 @@ SUBJ_INFO     = HERE / "data" / "raw" / "subject-info.csv"
 #   ecg_only  -- lambda_bp=0 ablation: does BP actually help?
 
 CONFIGS = [
-    dict(name="base",     latent_dim=128, hidden_dim=256, n_layers=5,
-         omega_0=5.0,  lambda_bp=1.0, dropout=0.1, epochs=300),
-    dict(name="omega15",  latent_dim=128, hidden_dim=256, n_layers=5,
-         omega_0=15.0, lambda_bp=1.0, dropout=0.1, epochs=300),
-    dict(name="deeper",   latent_dim=128, hidden_dim=256, n_layers=7,
-         omega_0=5.0,  lambda_bp=1.0, dropout=0.1, epochs=300),
-    dict(name="ecg_only", latent_dim=128, hidden_dim=256, n_layers=5,
-         omega_0=5.0,  lambda_bp=0.0, dropout=0.1, epochs=300),
+    dict(name="base_256",    latent_dim=256, hidden_dim=256, n_layers=5,
+         omega_0=5.0, lambda_bp=1.0, dropout=0.1, epochs=500),
+    dict(name="bp_low",      latent_dim=256, hidden_dim=256, n_layers=5,
+         omega_0=5.0, lambda_bp=0.1, dropout=0.1, epochs=500),
+    dict(name="bp_mid",      latent_dim=256, hidden_dim=256, n_layers=5,
+         omega_0=5.0, lambda_bp=0.5, dropout=0.1, epochs=500),
+    dict(name="ecg_only_256",latent_dim=256, hidden_dim=256, n_layers=5,
+         omega_0=5.0, lambda_bp=0.0, dropout=0.1, epochs=500),
 ]
 
 
@@ -135,30 +135,11 @@ def _balanced_mae(y_true, y_pred):
 
 def run_probes(train_z, train_ids, val_z, val_ids,
                test_z, test_ids, all_labels) -> list[dict]:
-    from sklearn.linear_model import Ridge, LogisticRegression
-    from sklearn.ensemble import (GradientBoostingRegressor, GradientBoostingClassifier,
-                                  RandomForestRegressor, RandomForestClassifier)
-    from sklearn.neural_network import MLPRegressor, MLPClassifier
+    from sklearn.linear_model import RidgeCV, LassoCV, ElasticNetCV, LogisticRegressionCV
     from sklearn.preprocessing import StandardScaler
     from sklearn.metrics import (mean_absolute_error, r2_score,
                                  accuracy_score, roc_auc_score)
-
-    reg_probes = [
-        ("ridge", Ridge(alpha=1.0)),
-        ("gbr",   GradientBoostingRegressor(n_estimators=200, max_depth=3,
-                                            learning_rate=0.05, random_state=42)),
-        ("rf",    RandomForestRegressor(n_estimators=200, random_state=42)),
-        ("mlp",   MLPRegressor(hidden_layer_sizes=(256, 128), max_iter=500,
-                               random_state=42)),
-    ]
-    cls_probes = [
-        ("logistic", LogisticRegression(max_iter=1000, C=1.0)),
-        ("gbc",      GradientBoostingClassifier(n_estimators=200, max_depth=3,
-                                                learning_rate=0.05, random_state=42)),
-        ("rfc",      RandomForestClassifier(n_estimators=200, random_state=42)),
-        ("mlp",      MLPClassifier(hidden_layer_sizes=(256, 128), max_iter=500,
-                                   random_state=42)),
-    ]
+    from xgboost import XGBRegressor, XGBClassifier
 
     rows = []
     for target, task in [("age", "reg"), ("bmi", "reg"), ("sex", "cls")]:
@@ -173,16 +154,44 @@ def run_probes(train_z, train_ids, val_z, val_ids,
         X_va_s = sc.transform(X_va)
         X_te_s = sc.transform(X_te) if len(X_te) > 0 else X_te
 
-        for pname, probe in (reg_probes if task == "reg" else cls_probes):
-            w = age_weights(y_tr) if (task == "reg" and target == "age") else None
+        w = age_weights(y_tr) if target == "age" else None
+
+        if task == "reg":
+            probes = [
+                ("ridge", RidgeCV(alphas=[0.01, 0.1, 1.0, 10.0, 100.0])),
+                ("lasso", LassoCV(cv=5, random_state=42, max_iter=5000)),
+                ("enet",  ElasticNetCV(cv=5, random_state=42, max_iter=5000,
+                                       l1_ratio=[0.1, 0.5, 0.7, 0.9, 1.0])),
+                ("xgb",   XGBRegressor(n_estimators=500, max_depth=4,
+                                       learning_rate=0.05, subsample=0.8,
+                                       colsample_bytree=0.8, random_state=42,
+                                       early_stopping_rounds=20,
+                                       eval_metric="rmse", verbosity=0)),
+            ]
+        else:
+            probes = [
+                ("logistic", LogisticRegressionCV(cv=5, max_iter=1000,
+                                                  random_state=42)),
+                ("xgb",      XGBClassifier(n_estimators=500, max_depth=4,
+                                           learning_rate=0.05, subsample=0.8,
+                                           colsample_bytree=0.8, random_state=42,
+                                           early_stopping_rounds=20,
+                                           eval_metric="logloss", verbosity=0)),
+            ]
+
+        for pname, probe in probes:
             print(f"  {target}/{pname} ...", flush=True)
+            fit_kwargs = {}
             if w is not None:
-                try:
-                    probe.fit(X_tr_s, y_tr, sample_weight=w)
-                except TypeError:
-                    probe.fit(X_tr_s, y_tr)
-            else:
+                fit_kwargs["sample_weight"] = w
+            if pname == "xgb":
+                fit_kwargs["eval_set"] = [(X_va_s, y_va)]
+                fit_kwargs["verbose"] = False
+            try:
+                probe.fit(X_tr_s, y_tr, **fit_kwargs)
+            except TypeError:
                 probe.fit(X_tr_s, y_tr)
+
             for sname, Xs, ys in [("val", X_va_s, y_va), ("test", X_te_s, y_te)]:
                 if len(Xs) == 0:
                     continue
