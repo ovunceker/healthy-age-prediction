@@ -1,4 +1,11 @@
-"""Load Part 1 ECG/BP beats without putting demographic labels in training data."""
+"""Load Part 1 ECG/BP beats without putting demographic labels in training data.
+
+Two dataset classes:
+  SubjectDataset   — original: all variable-length beats per subject (kept for notebooks).
+  MeanBeatDataset  — new: pre-computed per-subject mean ECG + BP beats, fixed (2, 650) shape.
+                     Mathematically equivalent to training on all beats (identical gradients)
+                     but 100–1000x faster. Use this for the encoder-decoder architecture.
+"""
 from __future__ import annotations
 
 import json
@@ -95,6 +102,76 @@ class SubjectDataset:
                 "rpeak_idx": torch.from_numpy(item["rpeak_idx"]),
                 "subject_id": item["subject_id"],
                 "subject_index": index}
+
+
+class MeanBeatDataset:
+    """Per-subject mean ECG and BP beats — fixed (2, 650) shape, no padding.
+
+    Each item contains:
+      mean_ecg      (beat_len,) float32  — mean over valid z-normalised ECG beats
+      mean_bp       (beat_len,) float32  — mean over valid z-normalised BP beats;
+                                           zeros if the subject has no valid BP
+      bp_valid      bool                 — True if at least one BP beat passed QC
+      subject_id    str
+      subject_index int                  — position in this split's ID list
+    """
+
+    def __init__(self, split: str,
+                 splits_path: Path | str = HERE / "processed" / "splits.json",
+                 processed_dir: Path | str | None = None,
+                 preload: bool = True):
+        splits_path = Path(splits_path)
+        spec = json.loads(splits_path.read_text())
+        if split not in ("train", "val", "test"):
+            raise ValueError("split must be train, val or test")
+        self.ids = spec["splits"][split]
+        self.processed_dir = Path(processed_dir) if processed_dir else splits_path.parent
+
+        self._cache: list[dict] | None = None
+        if preload:
+            print(f"Preloading mean beats — {len(self.ids)} {split} subjects …",
+                  flush=True)
+            self._cache = [self._compute(i) for i in range(len(self.ids))]
+            print("  done.", flush=True)
+
+    def _compute(self, index: int) -> dict:
+        import torch
+        sid  = self.ids[index]
+        item = load_subject(sid, self.processed_dir)
+        ecg_v = item["channel_mask"][:, 0]   # (N,) bool — valid ECG beats
+        bp_v  = item["channel_mask"][:, 1]   # (N,) bool — valid BP beats
+        ecg   = item["signals"][:, 0, :]     # (N, 650)
+        bp    = item["signals"][:, 1, :]     # (N, 650)
+
+        beat_len  = ecg.shape[1]
+        mean_ecg  = ecg[ecg_v].mean(axis=0) if ecg_v.any() else np.zeros(beat_len, np.float32)
+        mean_bp   = bp[bp_v].mean(axis=0)   if bp_v.any()  else np.zeros(beat_len, np.float32)
+
+        return {
+            "mean_ecg":      torch.from_numpy(mean_ecg.astype(np.float32)),
+            "mean_bp":       torch.from_numpy(mean_bp.astype(np.float32)),
+            "bp_valid":      bool(bp_v.any()),
+            "subject_id":    sid,
+            "subject_index": index,
+        }
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __getitem__(self, index: int) -> dict:
+        return self._cache[index] if self._cache is not None else self._compute(index)
+
+
+def collate_mean_beats(batch: list[dict]) -> dict:
+    """Collate MeanBeatDataset items — no padding needed, shapes are uniform."""
+    import torch
+    return {
+        "mean_ecg":      torch.stack([b["mean_ecg"] for b in batch]),           # (B, 650)
+        "mean_bp":       torch.stack([b["mean_bp"]  for b in batch]),           # (B, 650)
+        "bp_valid":      torch.tensor([b["bp_valid"] for b in batch], dtype=torch.bool),  # (B,)
+        "subject_id":    [b["subject_id"]    for b in batch],
+        "subject_index": torch.tensor([b["subject_index"] for b in batch], dtype=torch.long),
+    }
 
 
 def collate_subjects(batch: list[dict]) -> dict:

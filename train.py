@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
-"""Train the SIREN auto-decoder on ECG beats.
+"""Train the encoder-decoder on mean ECG + BP beats.
+
+Each subject is represented by their per-subject mean beat (one ECG + one BP
+waveform, each 650 samples).  The encoder maps (mean_ecg || mean_bp) -> z in a
+single forward pass; the SIREN decoder reconstructs both channels from z.
 
 Usage:
     python train.py                        # defaults
-    python train.py --epochs 200 --lr 5e-4
+    python train.py --epochs 300 --lr 1e-3
     python train.py --resume checkpoints/last.pt
 
-Outputs:
-    checkpoints/best.pt          best val-loss checkpoint
-    checkpoints/last.pt          final checkpoint
-    checkpoints/train_latents.npy  (788, 128) latent table for downstream probing
+Outputs (all under --ckpt-dir, default checkpoints/):
+    best.pt            checkpoint at lowest validation ECG loss
+    last.pt            final checkpoint
+    train_latents.npy  (n_train, latent_dim) -- encoded training subjects
+    train_ids.json     subject IDs matching train_latents rows
 """
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -26,32 +32,31 @@ from torch.utils.data import DataLoader
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from data.beat_dataset import SubjectDataset, collate_subjects
-from models import AutoDecoder
+from data.beat_dataset import MeanBeatDataset, collate_mean_beats
+from models import AutoEncoderDecoder
 
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # Paths & defaults
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 SPLITS_PATH   = HERE / "data" / "processed" / "splits.json"
 PROCESSED_DIR = HERE / "data" / "processed"
 CKPT_DIR      = HERE / "checkpoints"
 
-DEFAULT_EPOCHS     = 100
-DEFAULT_BATCH_SIZE = 8      # subjects per batch
+DEFAULT_EPOCHS     = 300
+DEFAULT_BATCH_SIZE = 64
 DEFAULT_LR         = 1e-3
 DEFAULT_LATENT_DIM = 128
 DEFAULT_HIDDEN_DIM = 256
 DEFAULT_N_LAYERS   = 5
-DEFAULT_OMEGA_0    = 5.0   # 30 is for high-freq 3D shapes; ECG beats are smooth 1D signals
-DEFAULT_MAX_BEATS  = 64     # beats sampled per subject per step (None = all)
-DEFAULT_VAL_EVERY    = 10   # run val every N epochs (expensive: encode_new per subject)
-DEFAULT_VAL_STEPS    = 200  # gradient steps in encode_new
-DEFAULT_VAL_SUBJECTS = 16   # subjects sampled for val (full val set is too slow per epoch)
+DEFAULT_OMEGA_0    = 5.0
+DEFAULT_LAMBDA_BP  = 1.0
+DEFAULT_DROPOUT    = 0.1
+DEFAULT_VAL_EVERY  = 20
 
 
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # Helpers
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 def get_device() -> torch.device:
     if torch.cuda.is_available():
         return torch.device("cuda")
@@ -60,124 +65,163 @@ def get_device() -> torch.device:
     return torch.device("cpu")
 
 
-def make_loaders(batch_size: int):
-    train_ds = SubjectDataset("train", SPLITS_PATH, PROCESSED_DIR)
-    val_ds   = SubjectDataset("val",   SPLITS_PATH, PROCESSED_DIR)
-    train_loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=True,
-        collate_fn=collate_subjects, num_workers=0,
-    )
-    # val is one subject at a time — encode_new runs per-subject anyway
-    val_loader = DataLoader(
-        val_ds, batch_size=1, shuffle=False,
-        collate_fn=collate_subjects, num_workers=0,
-    )
+def make_loaders(batch_size: int,
+                 splits_path: Path = SPLITS_PATH,
+                 processed_dir: Path = PROCESSED_DIR):
+    train_ds = MeanBeatDataset("train", splits_path, processed_dir)
+    val_ds   = MeanBeatDataset("val",   splits_path, processed_dir)
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
+                              collate_fn=collate_mean_beats, num_workers=0)
+    val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False,
+                              collate_fn=collate_mean_beats, num_workers=0)
     return train_loader, val_loader, len(train_ds), len(val_ds)
 
 
-def extract_ecg(batch: dict, device: torch.device,
-                max_beats: int | None = None):
-    """Return ECG beats (B, N, 650) and combined validity mask (B, N).
-
-    If max_beats is set and a subject has more beats, randomly sample that many.
-    This keeps memory stable and acts as light augmentation.
-    """
-    beats     = batch["signals"][:, :, 0, :].to(device)        # (B, N, 650)
-    ecg_valid = batch["channel_mask"][:, :, 0].to(device)      # (B, N)
-    beat_mask = batch["beat_mask"].to(device) & ecg_valid       # (B, N)
-
-    if max_beats is not None and beats.shape[1] > max_beats:
-        # sample max_beats columns uniformly; keep padding structure consistent
-        idx = torch.randperm(beats.shape[1], device=device)[:max_beats]
-        idx, _ = idx.sort()
-        beats     = beats[:, idx, :]
-        beat_mask = beat_mask[:, idx]
-
-    return beats, beat_mask
-
-
-# ----------------------------------------------------------------------------
-# Train / val loops
-# ----------------------------------------------------------------------------
-def train_epoch(model: AutoDecoder, loader: DataLoader,
+# ---------------------------------------------------------------------------
+# Train / val epoch
+# ---------------------------------------------------------------------------
+def train_epoch(model: AutoEncoderDecoder, loader: DataLoader,
                 optimizer: torch.optim.Optimizer,
-                device: torch.device,
-                max_beats: int | None) -> float:
+                device: torch.device) -> tuple[float, float, float]:
     model.train()
-    total, n = 0.0, 0
+    tot_loss = tot_ecg = tot_bp = 0.0
+    n = 0
     for batch in loader:
-        beats, beat_mask = extract_ecg(batch, device, max_beats)
-        subject_idx = batch["subject_index"].to(device)
-
-        # skip batch if every beat is masked out (shouldn't happen, but safe)
-        if not beat_mask.any():
-            continue
+        mean_ecg = batch["mean_ecg"].to(device)
+        mean_bp  = batch["mean_bp"].to(device)
+        bp_valid = batch["bp_valid"].to(device)
 
         optimizer.zero_grad()
-        out = model(subject_idx, beats, beat_mask)
+        out = model(mean_ecg, mean_bp, bp_valid)
         out["loss"].backward()
-        # gradient clipping: SIREN can produce large gradients early in training
+        nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
-        total += out["loss"].item()
+        tot_loss += out["loss"].item()
+        tot_ecg  += out["ecg_loss"].item()
+        tot_bp   += out["bp_loss"].item()
         n += 1
 
-    return total / max(n, 1)
+    return tot_loss / max(n, 1), tot_ecg / max(n, 1), tot_bp / max(n, 1)
 
 
-def run_validation(model: AutoDecoder, loader: DataLoader,
-                   device: torch.device, n_steps: int,
-                   max_subjects: int = DEFAULT_VAL_SUBJECTS) -> float:
-    """Encode a random subset of val subjects, return mean reconstruction MSE."""
-    total, n = 0.0, 0
-    model.decoder.eval()
-
-    for batch in loader:
-        if n >= max_subjects:
-            break
-        beats, beat_mask = extract_ecg(batch, device, max_beats=None)  # use all beats for val
-
-        if not beat_mask.any():
-            continue
-
-        # encode_new optimises z — needs gradients even though we're 'validating'
-        z = model.encode_new(beats, beat_mask, n_steps=n_steps)
-
-        # eval reconstruction MSE with the fitted z
-        with torch.no_grad():
-            N = beats.shape[1]
-            z_exp = z.expand(N, -1)
-            t_exp = model.t_coords.expand(N, -1)
-            pred   = model.decoder(z_exp, t_exp)                # (N, 650, 1)
-            target = beats.reshape(N, model.beat_len).unsqueeze(-1)
-            mask   = beat_mask.reshape(N)
-            loss   = nn.functional.mse_loss(pred[mask], target[mask])
-            total += loss.item()
+def val_epoch(model: AutoEncoderDecoder, loader: DataLoader,
+              device: torch.device) -> tuple[float, float]:
+    model.eval()
+    tot_ecg = tot_bp = 0.0
+    n = 0
+    with torch.no_grad():
+        for batch in loader:
+            mean_ecg = batch["mean_ecg"].to(device)
+            mean_bp  = batch["mean_bp"].to(device)
+            bp_valid = batch["bp_valid"].to(device)
+            out = model(mean_ecg, mean_bp, bp_valid)
+            tot_ecg += out["ecg_loss"].item()
+            tot_bp  += out["bp_loss"].item()
             n += 1
-
-    # encode_new's try/finally restores decoder mode, but set it back explicitly
-    model.decoder.train()
-    return total / max(n, 1)
+    return tot_ecg / max(n, 1), tot_bp / max(n, 1)
 
 
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # Checkpointing
-# ----------------------------------------------------------------------------
-def save_checkpoint(path: Path, model: AutoDecoder, epoch: int,
-                    train_loss: float, val_loss: float, cfg: dict):
+# ---------------------------------------------------------------------------
+def save_checkpoint(path: Path, model: AutoEncoderDecoder, epoch: int,
+                    train_loss: float, val_ecg: float, cfg: dict):
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save({
         "epoch":       epoch,
         "train_loss":  train_loss,
-        "val_loss":    val_loss,
+        "val_ecg":     val_ecg,
         "model_state": model.state_dict(),
         "config":      cfg,
     }, path)
 
 
-# ----------------------------------------------------------------------------
-# Main
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Callable training function (used by grid_search.py)
+# ---------------------------------------------------------------------------
+def train_model(
+    cfg: dict,
+    train_loader: DataLoader,
+    val_loader:   DataLoader,
+    device: torch.device,
+    ckpt_dir: Path,
+    *,
+    epochs: int    = DEFAULT_EPOCHS,
+    lr: float      = DEFAULT_LR,
+    val_every: int = DEFAULT_VAL_EVERY,
+    resume: Path | None = None,
+) -> AutoEncoderDecoder:
+    """Train an AutoEncoderDecoder and return it."""
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    model = AutoEncoderDecoder(**cfg).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"Model: {n_params:,} parameters", flush=True)
+
+    optimizer = torch.optim.Adam([
+        {"params": model.encoder.parameters(), "lr": lr},
+        {"params": model.decoder.parameters(), "lr": lr * 0.1},
+    ])
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=epochs, eta_min=lr * 0.01
+    )
+
+    start_epoch = 1
+    best_val    = float("inf")
+
+    if resume:
+        ckpt = torch.load(resume, map_location=device, weights_only=True)
+        model.load_state_dict(ckpt["model_state"])
+        start_epoch = ckpt["epoch"] + 1
+        best_val    = ckpt.get("val_ecg", float("inf"))
+        print(f"Resumed from epoch {ckpt['epoch']}  (best val_ecg: {best_val:.4f})",
+              flush=True)
+
+    t0 = time.time()
+    for epoch in range(start_epoch, epochs + 1):
+        tr_loss, tr_ecg, tr_bp = train_epoch(model, train_loader, optimizer, device)
+        scheduler.step()
+
+        val_str = ""
+        if epoch % val_every == 0:
+            v_ecg, v_bp = val_epoch(model, val_loader, device)
+            val_str = f" | val ecg={v_ecg:.4f} bp={v_bp:.4f}"
+            if v_ecg < best_val:
+                best_val = v_ecg
+                save_checkpoint(ckpt_dir / "best.pt", model, epoch,
+                                tr_loss, v_ecg, cfg)
+                val_str += " ✓"
+
+        elapsed = time.time() - t0
+        lr_now  = scheduler.get_last_lr()[0]
+        print(f"epoch {epoch:4d}/{epochs} | "
+              f"loss {tr_loss:.4f}  ecg {tr_ecg:.4f}  bp {tr_bp:.4f}"
+              f"{val_str} | lr {lr_now:.2e} | {elapsed:.0f}s", flush=True)
+
+    save_checkpoint(ckpt_dir / "last.pt", model, epochs, tr_loss, best_val, cfg)
+
+    # Encode all train subjects with the final encoder
+    model.eval()
+    all_z, all_ids = [], []
+    for batch in train_loader:
+        z = model.encode(batch["mean_ecg"].to(device),
+                         batch["mean_bp"].to(device))
+        all_z.append(z.cpu().numpy())
+        all_ids.extend(batch["subject_id"])
+    train_z = np.vstack(all_z)
+    np.save(ckpt_dir / "train_latents.npy", train_z)
+    (ckpt_dir / "train_ids.json").write_text(json.dumps(all_ids))
+
+    print(f"\nDone. Best val ECG loss: {best_val:.4f}", flush=True)
+    print(f"Latent table -> {ckpt_dir}/train_latents.npy  shape: {train_z.shape}",
+          flush=True)
+    return model
+
+
+# ---------------------------------------------------------------------------
+# Main (CLI entry point)
+# ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -187,85 +231,32 @@ def main():
     ap.add_argument("--latent-dim",  type=int,   default=DEFAULT_LATENT_DIM)
     ap.add_argument("--hidden-dim",  type=int,   default=DEFAULT_HIDDEN_DIM)
     ap.add_argument("--n-layers",    type=int,   default=DEFAULT_N_LAYERS)
-    ap.add_argument("--max-beats",   type=int,   default=DEFAULT_MAX_BEATS,
-                    help="Max beats sampled per subject per step (None=all)")
+    ap.add_argument("--omega-0",     type=float, default=DEFAULT_OMEGA_0)
+    ap.add_argument("--lambda-bp",   type=float, default=DEFAULT_LAMBDA_BP)
+    ap.add_argument("--dropout",     type=float, default=DEFAULT_DROPOUT)
     ap.add_argument("--val-every",   type=int,   default=DEFAULT_VAL_EVERY)
-    ap.add_argument("--val-steps",    type=int,   default=DEFAULT_VAL_STEPS)
-    ap.add_argument("--val-subjects", type=int,   default=DEFAULT_VAL_SUBJECTS,
-                    help="val subjects sampled per run (full 166 is too slow per epoch)")
-    ap.add_argument("--resume",      type=Path,  default=None,
-                    help="Path to a checkpoint to resume from")
+    ap.add_argument("--resume",      type=Path,  default=None)
+    ap.add_argument("--ckpt-dir",    type=Path,  default=CKPT_DIR)
     args = ap.parse_args()
 
     device = get_device()
-    print(f"Device: {device}")
+    print(f"Device: {device}", flush=True)
 
     train_loader, val_loader, n_train, n_val = make_loaders(args.batch_size)
     print(f"Train: {n_train} subjects | Val: {n_val} subjects | "
-          f"Batch size: {args.batch_size} | Max beats/subject: {args.max_beats}")
+          f"Batch: {args.batch_size}", flush=True)
 
     cfg = dict(
-        n_subjects  = n_train,
-        latent_dim  = args.latent_dim,
-        hidden_dim  = args.hidden_dim,
-        n_layers    = args.n_layers,
-        omega_0     = DEFAULT_OMEGA_0,
+        latent_dim = args.latent_dim,
+        hidden_dim = args.hidden_dim,
+        n_layers   = args.n_layers,
+        omega_0    = args.omega_0,
+        lambda_bp  = args.lambda_bp,
+        dropout    = args.dropout,
     )
-    model = AutoDecoder(**cfg).to(device)
-    total_params = sum(p.numel() for p in model.parameters())
-    print(f"Model: {total_params:,} parameters")
-
-    # Latents need a higher LR than the decoder — standard auto-decoder practice.
-    # Small latents + same LR as decoder = latents barely move = loss stuck at ~1.0.
-    optimizer = torch.optim.Adam([
-        {"params": model.latents.parameters(), "lr": args.lr},
-        {"params": model.decoder.parameters(), "lr": args.lr * 0.1},
-    ])
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=args.epochs, eta_min=args.lr * 0.01
-    )
-
-    start_epoch = 1
-    best_val    = float("inf")
-
-    if args.resume:
-        ckpt = torch.load(args.resume, map_location=device, weights_only=True)
-        model.load_state_dict(ckpt["model_state"])
-        start_epoch = ckpt["epoch"] + 1
-        best_val    = ckpt.get("val_loss", float("inf"))
-        print(f"Resumed from epoch {ckpt['epoch']}  (best val so far: {best_val:.4f})")
-
-    CKPT_DIR.mkdir(parents=True, exist_ok=True)
-    t0 = time.time()
-    tr_loss = float("nan")  # in case epochs=0
-
-    for epoch in range(start_epoch, args.epochs + 1):
-        tr_loss = train_epoch(model, train_loader, optimizer, device, args.max_beats)
-        scheduler.step()
-
-        val_str = ""
-        if epoch % args.val_every == 0:
-            vl = run_validation(model, val_loader, device, args.val_steps, args.val_subjects)
-            val_str = f" | val {vl:.4f}"
-            if vl < best_val:
-                best_val = vl
-                save_checkpoint(CKPT_DIR / "best.pt", model, epoch, tr_loss, vl, cfg)
-                val_str += " ✓"
-
-        elapsed = time.time() - t0
-        lr_now  = scheduler.get_last_lr()[0]
-        print(f"epoch {epoch:4d}/{args.epochs} | "
-              f"train {tr_loss:.4f}{val_str} | "
-              f"lr {lr_now:.2e} | {elapsed:.0f}s", flush=True)
-
-    # save final checkpoint + latent table for downstream probing
-    save_checkpoint(CKPT_DIR / "last.pt", model, args.epochs, tr_loss, best_val, cfg)
-    latents_np = model.latents.weight.detach().cpu().numpy()
-    np.save(CKPT_DIR / "train_latents.npy", latents_np)
-
-    print(f"\nDone. Best val loss: {best_val:.4f}")
-    print(f"Checkpoints  → {CKPT_DIR}/best.pt, last.pt")
-    print(f"Latent table → {CKPT_DIR}/train_latents.npy  shape: {latents_np.shape}")
+    train_model(cfg, train_loader, val_loader, device, args.ckpt_dir,
+                epochs=args.epochs, lr=args.lr, val_every=args.val_every,
+                resume=args.resume)
 
 
 if __name__ == "__main__":
