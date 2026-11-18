@@ -223,3 +223,6 @@ data/processed/
 *.npz
 __pycache__/
 .ipynb_checkpoints/
+checkpoints/
+anaconda_projects/
+.vscode/
