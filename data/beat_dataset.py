@@ -1,8 +1,9 @@
 """Load Part 1 ECG/BP beats without putting demographic labels in training data.
 
 Two dataset classes:
-  SubjectDataset   — original: all variable-length beats per subject (kept for notebooks).
-  MeanBeatDataset  — new: pre-computed per-subject mean ECG + BP beats, fixed (2, 650) shape.
+  SubjectDataset      — original: all variable-length beats per subject (kept for notebooks).
+  MeanBeatDataset     — new: pre-computed per-subject mean ECG + BP beats, fixed (2, 650) shape.
+  MeanBeatDatasetV4   — v4: mean+std waveforms + HRV features; used by train_v4.py.
                      Mathematically equivalent to training on all beats (identical gradients)
                      but 100–1000x faster. Use this for the encoder-decoder architecture.
 """
@@ -198,3 +199,115 @@ def collate_subjects(batch: list[dict]) -> dict:
             "subject_id": [item["subject_id"] for item in batch],
             "subject_index": torch.tensor([item["subject_index"] for item in batch],
                                           dtype=torch.long)}
+
+
+# ---------------------------------------------------------------------------
+# V4: HRV utilities + extended dataset
+# ---------------------------------------------------------------------------
+
+N_HRV = 4  # number of HRV scalar features returned by compute_hrv_features
+
+
+def compute_hrv_features(rpeak_idx: np.ndarray, fs: int = 1000) -> np.ndarray:
+    """Compute 4 time-domain HRV features from R-peak sample indices.
+
+    Returns float32 (4,): [mean_rr_ms, sdnn_ms, rmssd_ms, pnn50].
+    Returns zeros if fewer than 2 physiologically plausible RR intervals.
+    """
+    if len(rpeak_idx) < 2:
+        return np.zeros(N_HRV, dtype=np.float32)
+    rr = np.diff(rpeak_idx.astype(np.float64)) * (1000.0 / fs)  # convert to ms
+    rr = rr[(rr > 300) & (rr < 2000)]                           # physiological screen
+    if len(rr) < 2:
+        return np.zeros(N_HRV, dtype=np.float32)
+    succ = np.diff(rr)
+    return np.array([
+        rr.mean(),
+        rr.std(ddof=0),
+        np.sqrt(np.mean(succ ** 2)) if len(succ) > 0 else 0.0,
+        float(np.mean(np.abs(succ) > 50.0)) if len(succ) > 0 else 0.0,
+    ], dtype=np.float32)
+
+
+class MeanBeatDatasetV4:
+    """Per-subject mean+std ECG/BP waveforms plus HRV features.
+
+    Extends MeanBeatDataset with beat-to-beat variability (std waveforms)
+    and 4 time-domain HRV features derived from rpeak_idx. Used by train_v4.py.
+
+    Each item:
+      mean_ecg      (beat_len,) float32  — mean over valid ECG beats
+      std_ecg       (beat_len,) float32  — std  over valid ECG beats; zeros if n<=1
+      mean_bp       (beat_len,) float32  — mean over valid BP beats; zeros if none
+      std_bp        (beat_len,) float32  — std  over valid BP beats; zeros if n<=1
+      hrv           (N_HRV,)   float32  — mean_rr, sdnn, rmssd, pnn50 (ms / fraction)
+      bp_valid      bool
+      subject_id    str
+      subject_index int
+    """
+
+    def __init__(self, split: str,
+                 splits_path: Path | str = HERE / "processed" / "splits.json",
+                 processed_dir: Path | str | None = None,
+                 preload: bool = True):
+        splits_path = Path(splits_path)
+        spec = json.loads(splits_path.read_text())
+        if split not in ("train", "val", "test"):
+            raise ValueError("split must be train, val or test")
+        self.ids = spec["splits"][split]
+        self.processed_dir = Path(processed_dir) if processed_dir else splits_path.parent
+
+        self._cache: list[dict] | None = None
+        if preload:
+            print(f"[V4] Preloading mean+std beats — {len(self.ids)} {split} subjects …",
+                  flush=True)
+            self._cache = [self._compute(i) for i in range(len(self.ids))]
+            print("  done.", flush=True)
+
+    def _compute(self, index: int) -> dict:
+        import torch
+        sid  = self.ids[index]
+        item = load_subject(sid, self.processed_dir)
+        ecg_v = item["channel_mask"][:, 0]
+        bp_v  = item["channel_mask"][:, 1]
+        ecg   = item["signals"][:, 0, :]
+        bp    = item["signals"][:, 1, :]
+        beat_len = ecg.shape[1]
+
+        mean_ecg = ecg[ecg_v].mean(axis=0)              if ecg_v.any()       else np.zeros(beat_len, np.float32)
+        std_ecg  = ecg[ecg_v].std(axis=0, ddof=0)       if ecg_v.sum() > 1   else np.zeros(beat_len, np.float32)
+        mean_bp  = bp[bp_v].mean(axis=0)                if bp_v.any()        else np.zeros(beat_len, np.float32)
+        std_bp   = bp[bp_v].std(axis=0, ddof=0)         if bp_v.sum() > 1    else np.zeros(beat_len, np.float32)
+        hrv      = compute_hrv_features(item["rpeak_idx"])
+
+        return {
+            "mean_ecg":      torch.from_numpy(mean_ecg.astype(np.float32)),
+            "std_ecg":       torch.from_numpy(std_ecg.astype(np.float32)),
+            "mean_bp":       torch.from_numpy(mean_bp.astype(np.float32)),
+            "std_bp":        torch.from_numpy(std_bp.astype(np.float32)),
+            "hrv":           torch.from_numpy(hrv),
+            "bp_valid":      bool(bp_v.any()),
+            "subject_id":    sid,
+            "subject_index": index,
+        }
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __getitem__(self, index: int) -> dict:
+        return self._cache[index] if self._cache is not None else self._compute(index)
+
+
+def collate_mean_beats_v4(batch: list[dict]) -> dict:
+    """Collate MeanBeatDatasetV4 items — no padding needed, shapes are uniform."""
+    import torch
+    return {
+        "mean_ecg":      torch.stack([b["mean_ecg"]  for b in batch]),
+        "std_ecg":       torch.stack([b["std_ecg"]   for b in batch]),
+        "mean_bp":       torch.stack([b["mean_bp"]   for b in batch]),
+        "std_bp":        torch.stack([b["std_bp"]    for b in batch]),
+        "hrv":           torch.stack([b["hrv"]       for b in batch]),
+        "bp_valid":      torch.tensor([b["bp_valid"] for b in batch], dtype=torch.bool),
+        "subject_id":    [b["subject_id"]    for b in batch],
+        "subject_index": torch.tensor([b["subject_index"] for b in batch], dtype=torch.long),
+    }
