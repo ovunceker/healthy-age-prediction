@@ -1,0 +1,14 @@
+{
+  "id": "ozguneker/ecg-train-v7",
+  "title": "ECG Train V7",
+  "code_file": "train_v7_kaggle.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": ["ozguneker/ecg-processed"],
+  "competition_sources": [],
+  "kernel_sources": []
+}
