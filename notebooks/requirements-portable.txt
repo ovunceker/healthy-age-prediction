@@ -1,0 +1,10 @@
+numpy>=1.26,<3
+scipy>=1.11
+wfdb>=4
+neurokit2>=0.2
+torch>=2
+pandas>=2
+matplotlib>=3.8
+scikit-learn>=1.4
+xgboost>=2
+jupyterlab>=4
