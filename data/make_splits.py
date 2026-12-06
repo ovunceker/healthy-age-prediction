@@ -47,7 +47,7 @@ def make_splits(manifest: Path, output: Path, seed: int = 42,
         age = (metadata.get(sid, {}).get("Age_group", "") or "").strip()
         age = age if age and age.lower() != "nan" else "unknown"
         age_by_id[sid] = age
-        groups[(row.get("device", "unknown"), age)].append(sid)
+        groups[age].append(sid)
 
     rng = np.random.default_rng(seed)
     splits = {"train": [], "val": [], "test": []}
@@ -55,8 +55,8 @@ def make_splits(manifest: Path, output: Path, seed: int = 42,
         ids = np.array(sorted(groups[group]))
         rng.shuffle(ids)
         n = len(ids)
-        n_test = round(n * 0.15)
-        n_val = round(n * 0.15)
+        n_test = round(n * 0.20)
+        n_val = round(n * 0.20)
         # Tiny strata stay in train; validation/test are balanced across
         # the cohort without requiring every rare age/device cell in each.
         if n < 4:
@@ -92,7 +92,7 @@ def make_splits(manifest: Path, output: Path, seed: int = 42,
         "source_manifest": source_manifest,
         "seed": seed,
         "unit": "subject",
-        "stratified_by": ["device", "Age_group"],
+        "stratified_by": ["Age_group"],
         "missing_age_policy": ("train_only" if not include_missing_age
                                else "original_stratified_split"),
         "excluded_status_counts": dict(dropped),
