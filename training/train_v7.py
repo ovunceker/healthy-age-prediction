@@ -8,9 +8,9 @@ latent. The decoder reconstructs each of the K beats, giving stronger
 gradients than reconstructing only the mean.
 
 Usage:
-    python train_v7.py                        # defaults (500 epochs, K=16)
-    python train_v7.py --n-beats 32           # more beats per step
-    python train_v7.py --resume checkpoints/base_v7/last.pt
+    python training/train_v7.py                        # defaults (500 epochs, K=16)
+    python training/train_v7.py --n-beats 32           # more beats per step
+    python training/train_v7.py --resume checkpoints/base_v7/last.pt
 
 Outputs (all under --ckpt-dir, default checkpoints/base_v7/):
     best.pt                       checkpoint at lowest validation ECG loss
@@ -32,7 +32,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[1]  # repo root (this script lives in training/)
 sys.path.insert(0, str(HERE))
 
 from data.beat_dataset import (BeatSequenceDataset, collate_beat_sequences)

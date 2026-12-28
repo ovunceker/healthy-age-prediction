@@ -12,9 +12,9 @@ Changes vs. the original probe.py
   probe to check whether ECG signals carry age/sex/BMI beyond device confound.
 
 Usage:
-    python probe.py                     # encode all splits, fit probes, print results
-    python probe.py --skip-encode       # reuse saved latent .npy files
-    python probe.py --encode-only       # just encode, skip probing
+    python analysis/probe.py                     # encode all splits, fit probes, print results
+    python analysis/probe.py --skip-encode       # reuse saved latent .npy files
+    python analysis/probe.py --encode-only       # just encode, skip probing
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[1]  # repo root (this script lives in analysis/)
 sys.path.insert(0, str(HERE))
 
 from data.beat_dataset import MeanBeatDataset, collate_mean_beats

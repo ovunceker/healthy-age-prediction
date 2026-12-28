@@ -30,8 +30,8 @@ resamples are used for every feature set, so paired differences
 information beyond HRV.
 
 Usage:
-    python probe_hrv_only.py
-    python probe_hrv_only.py --splits data/processed/splits_ott.json \
+    python analysis/probe_hrv_only.py
+    python analysis/probe_hrv_only.py --splits data/processed/splits_ott.json \
         --v7 checkpoints/base_v7_ott --out results/hrv_only --B 2000
 """
 from __future__ import annotations
@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import sys
 import warnings
 from pathlib import Path
 
@@ -55,9 +56,10 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVR
 from xgboost import XGBClassifier, XGBRegressor
 
-from data.beat_dataset import compute_hrv_features
+HERE = Path(__file__).resolve().parents[1]  # repo root (this script lives in analysis/)
+sys.path.insert(0, str(HERE))
 
-HERE = Path(__file__).resolve().parent
+from data.beat_dataset import compute_hrv_features  # noqa: E402
 AGE_MID = {1: 18.5, 2: 22., 3: 27., 4: 32., 5: 37., 6: 42., 7: 47., 8: 52.,
            9: 57., 10: 62., 11: 67., 12: 72., 13: 77., 14: 82., 15: 88.5}
 AGE_LABELS = ['18-19', '20-24', '25-29', '30-34', '35-39', '40-44', '45-49',

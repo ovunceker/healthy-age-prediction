@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""Train V4 encoder-decoder (CNN encoder + std waveforms + HRV features).
+"""Train V5 encoder-decoder (ResNet-1D encoder + std waveforms + HRV features).
 
-Each subject is represented by:
-  * per-subject mean+std ECG and BP beat (4 × 650 waveforms)
-  * 4 time-domain HRV features from rpeak_idx (mean_rr, sdnn, rmssd, pnn50)
+Same inputs as V4 but encoder uses residual connections for deeper feature
+extraction without vanishing gradients (4 stages: 32→64→128→256 channels).
 
 Usage:
-    python train_v4.py                        # defaults
-    python train_v4.py --epochs 500 --lr 1e-3
-    python train_v4.py --resume checkpoints/base_v4/last.pt
+    python training/train_v5.py                        # defaults (500 epochs)
+    python training/train_v5.py --resume checkpoints/base_v5/last.pt
 
-Outputs (all under --ckpt-dir, default checkpoints/base_v4/):
-    best.pt            checkpoint at lowest validation ECG loss
-    last.pt            final checkpoint
-    train_latents.npy  (n_train, latent_dim)
-    train_ids.json
+Outputs (all under --ckpt-dir, default checkpoints/base_v5/):
+    best.pt                       checkpoint at lowest validation ECG loss
+    last.pt                       final checkpoint
+    loss_log.json                 train/val losses at every val checkpoint
+    {train,val,test}_latents.npy  latents from best checkpoint
+    {train,val,test}_ids.json
 """
 from __future__ import annotations
 
@@ -29,15 +28,15 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[1]  # repo root (this script lives in training/)
 sys.path.insert(0, str(HERE))
 
 from data.beat_dataset import MeanBeatDatasetV4, collate_mean_beats_v4
-from models import AutoEncoderDecoderV4
+from models import AutoEncoderDecoderV5
 
 SPLITS_PATH   = HERE / "data" / "processed" / "splits.json"
 PROCESSED_DIR = HERE / "data" / "processed"
-CKPT_DIR      = HERE / "checkpoints" / "base_v4"
+CKPT_DIR      = HERE / "checkpoints" / "base_v5"
 
 DEFAULT_EPOCHS     = 500
 DEFAULT_BATCH_SIZE = 64
@@ -76,9 +75,7 @@ def _batch_to_device(batch: dict, device: torch.device) -> dict:
             for k, v in batch.items()}
 
 
-def train_epoch(model: AutoEncoderDecoderV4, loader: DataLoader,
-                optimizer: torch.optim.Optimizer,
-                device: torch.device) -> tuple[float, float, float]:
+def train_epoch(model, loader, optimizer, device):
     model.train()
     tot_loss = tot_ecg = tot_bp = 0.0
     n = 0
@@ -97,8 +94,7 @@ def train_epoch(model: AutoEncoderDecoderV4, loader: DataLoader,
     return tot_loss / max(n, 1), tot_ecg / max(n, 1), tot_bp / max(n, 1)
 
 
-def val_epoch(model: AutoEncoderDecoderV4, loader: DataLoader,
-              device: torch.device) -> tuple[float, float]:
+def val_epoch(model, loader, device):
     model.eval()
     tot_ecg = tot_bp = 0.0
     n = 0
@@ -113,8 +109,7 @@ def val_epoch(model: AutoEncoderDecoderV4, loader: DataLoader,
     return tot_ecg / max(n, 1), tot_bp / max(n, 1)
 
 
-def save_checkpoint(path: Path, model: AutoEncoderDecoderV4, epoch: int,
-                    train_loss: float, val_ecg: float, cfg: dict):
+def save_checkpoint(path, model, epoch, train_loss, val_ecg, cfg):
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save({
         "epoch":       epoch,
@@ -122,27 +117,18 @@ def save_checkpoint(path: Path, model: AutoEncoderDecoderV4, epoch: int,
         "val_ecg":     val_ecg,
         "model_state": model.state_dict(),
         "config":      cfg,
-        "version":     "v4",
+        "version":     "v5",
     }, path)
 
 
-def train_model(
-    cfg: dict,
-    train_loader: DataLoader,
-    val_loader:   DataLoader,
-    device: torch.device,
-    ckpt_dir: Path,
-    *,
-    epochs: int    = DEFAULT_EPOCHS,
-    lr: float      = DEFAULT_LR,
-    val_every: int = DEFAULT_VAL_EVERY,
-    resume: Path | None = None,
-) -> AutoEncoderDecoderV4:
+def train_model(cfg, train_loader, val_loader, device, ckpt_dir, *,
+                epochs=DEFAULT_EPOCHS, lr=DEFAULT_LR,
+                val_every=DEFAULT_VAL_EVERY, resume=None):
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    model = AutoEncoderDecoderV4(**cfg).to(device)
+    model = AutoEncoderDecoderV5(**cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"Model (V4): {n_params:,} parameters", flush=True)
+    print(f"Model (V5): {n_params:,} parameters", flush=True)
 
     optimizer = torch.optim.Adam([
         {"params": model.encoder.parameters(), "lr": lr},
@@ -197,22 +183,22 @@ def train_model(
 
     save_checkpoint(ckpt_dir / "last.pt", model, epochs, tr_loss, best_val, cfg)
 
-    # Reload best checkpoint for encoding
+    # Reload best checkpoint and encode all splits
     best_ckpt = torch.load(ckpt_dir / "best.pt", map_location=device, weights_only=True)
     model.load_state_dict(best_ckpt["model_state"])
     model.eval()
 
-    val_ds  = MeanBeatDatasetV4("val",  SPLITS_PATH,   PROCESSED_DIR)
-    test_ds = MeanBeatDatasetV4("test", SPLITS_PATH,   PROCESSED_DIR)
+    val_ds  = MeanBeatDatasetV4("val",  SPLITS_PATH, PROCESSED_DIR)
+    test_ds = MeanBeatDatasetV4("test", SPLITS_PATH, PROCESSED_DIR)
     val_loader_enc  = DataLoader(val_ds,  batch_size=64, shuffle=False,
                                  collate_fn=collate_mean_beats_v4, num_workers=0)
     test_loader_enc = DataLoader(test_ds, batch_size=64, shuffle=False,
                                  collate_fn=collate_mean_beats_v4, num_workers=0)
 
-    def _encode(loader):
+    def _encode(ldr):
         zs, ids = [], []
         with torch.no_grad():
-            for batch in loader:
+            for batch in ldr:
                 b = _batch_to_device(batch, device)
                 z = model.encode(b["mean_ecg"], b["std_ecg"],
                                  b["mean_bp"],  b["std_bp"], b["hrv"])
@@ -241,18 +227,18 @@ def train_model(
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--epochs",      type=int,   default=DEFAULT_EPOCHS)
-    ap.add_argument("--batch-size",  type=int,   default=DEFAULT_BATCH_SIZE)
-    ap.add_argument("--lr",          type=float, default=DEFAULT_LR)
-    ap.add_argument("--latent-dim",  type=int,   default=DEFAULT_LATENT_DIM)
-    ap.add_argument("--hidden-dim",  type=int,   default=DEFAULT_HIDDEN_DIM)
-    ap.add_argument("--n-layers",    type=int,   default=DEFAULT_N_LAYERS)
-    ap.add_argument("--omega-0",     type=float, default=DEFAULT_OMEGA_0)
-    ap.add_argument("--lambda-bp",   type=float, default=DEFAULT_LAMBDA_BP)
-    ap.add_argument("--dropout",     type=float, default=DEFAULT_DROPOUT)
-    ap.add_argument("--val-every",   type=int,   default=DEFAULT_VAL_EVERY)
-    ap.add_argument("--resume",      type=Path,  default=None)
-    ap.add_argument("--ckpt-dir",    type=Path,  default=CKPT_DIR)
+    ap.add_argument("--epochs",     type=int,   default=DEFAULT_EPOCHS)
+    ap.add_argument("--batch-size", type=int,   default=DEFAULT_BATCH_SIZE)
+    ap.add_argument("--lr",         type=float, default=DEFAULT_LR)
+    ap.add_argument("--latent-dim", type=int,   default=DEFAULT_LATENT_DIM)
+    ap.add_argument("--hidden-dim", type=int,   default=DEFAULT_HIDDEN_DIM)
+    ap.add_argument("--n-layers",   type=int,   default=DEFAULT_N_LAYERS)
+    ap.add_argument("--omega-0",    type=float, default=DEFAULT_OMEGA_0)
+    ap.add_argument("--lambda-bp",  type=float, default=DEFAULT_LAMBDA_BP)
+    ap.add_argument("--dropout",    type=float, default=DEFAULT_DROPOUT)
+    ap.add_argument("--val-every",  type=int,   default=DEFAULT_VAL_EVERY)
+    ap.add_argument("--resume",     type=Path,  default=None)
+    ap.add_argument("--ckpt-dir",   type=Path,  default=CKPT_DIR)
     args = ap.parse_args()
 
     device = get_device()

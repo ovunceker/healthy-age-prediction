@@ -1,25 +1,24 @@
 #!/usr/bin/env python3
-"""Grid search over V4 encoder-decoder configs.
+"""Grid search over encoder-decoder configs. Runs locally in ~30 minutes.
 
-Ablates lambda_bp (does BP still help with the richer CNN+HRV encoder?).
-Writes checkpoints/<name>/ per config and checkpoints/grid_results_v4.csv overall.
+Configs ablate: omega_0, n_layers, and BP contribution (lambda_bp=0 ablation).
+All subjects encoded with a single encoder forward pass -- no encode_new loop.
+Writes checkpoints/<name>/ per config and checkpoints/grid_results.csv overall.
 
-Two-step workflow (if sklearn and PyTorch are in different envs):
-    python grid_search_v4.py --encode-only
-    conda run -n ml_gpu_env python grid_search_v4.py --probe-only
+Two-step workflow (needed if sklearn and PyTorch live in different environments):
+    # Step 1 — training + encoding (requires PyTorch/MPS, base env):
+    python training/grid_search.py --encode-only
+
+    # Step 2 — probes only (requires sklearn, ml_gpu_env):
+    conda run -n ml_gpu_env python training/grid_search.py --probe-only
 
 Usage:
-    python grid_search_v4.py               # full grid
-    python grid_search_v4.py --smoke-test  # 1 epoch, 10 subjects — error check only
-    python grid_search_v4.py --encode-only
-    python grid_search_v4.py --probe-only
+    python training/grid_search.py               # full grid (single env with both)
+    python training/grid_search.py --smoke-test  # 1 epoch, 10 subjects -- error check only
+    python training/grid_search.py --encode-only # train + encode, skip probes
+    python training/grid_search.py --probe-only  # load saved latents, run probes only
 """
 from __future__ import annotations
-
-# Must be set before any import that loads libomp (torch, sklearn, xgboost)
-import os
-os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import argparse
 import csv
@@ -31,7 +30,7 @@ from pathlib import Path
 
 import numpy as np
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[1]  # repo root (this script lives in training/)
 sys.path.insert(0, str(HERE))
 
 SPLITS_PATH   = HERE / "data" / "processed" / "splits.json"
@@ -39,18 +38,29 @@ PROCESSED_DIR = HERE / "data" / "processed"
 SUBJ_INFO     = HERE / "data" / "raw" / "subject-info.csv"
 
 # ---------------------------------------------------------------------------
-# Configs — each changes exactly ONE dimension vs. base_v4
+# Configs
 # ---------------------------------------------------------------------------
+# Each config changes exactly ONE dimension vs. the base so effects are clear.
+#   base      -- reference  (omega_0=5, 5 layers, with BP)
+#   omega15   -- higher SIREN frequency (more capacity for sharp transitions)
+#   deeper    -- 7-layer decoder (more network depth)
+#   ecg_only  -- lambda_bp=0 ablation: does BP actually help?
+
 CONFIGS = [
-    dict(name="base_v4",      latent_dim=256, hidden_dim=256, n_layers=5,
+    dict(name="base_256",    latent_dim=256, hidden_dim=256, n_layers=5,
          omega_0=5.0, lambda_bp=1.0, dropout=0.1, epochs=500),
-    dict(name="ecg_only_v4",  latent_dim=256, hidden_dim=256, n_layers=5,
-         omega_0=5.0, lambda_bp=0.0, dropout=0.1, epochs=500),
-    dict(name="bp_low_v4",    latent_dim=256, hidden_dim=256, n_layers=5,
+    dict(name="bp_low",      latent_dim=256, hidden_dim=256, n_layers=5,
          omega_0=5.0, lambda_bp=0.1, dropout=0.1, epochs=500),
+    dict(name="bp_mid",      latent_dim=256, hidden_dim=256, n_layers=5,
+         omega_0=5.0, lambda_bp=0.5, dropout=0.1, epochs=500),
+    dict(name="ecg_only_256",latent_dim=256, hidden_dim=256, n_layers=5,
+         omega_0=5.0, lambda_bp=0.0, dropout=0.1, epochs=500),
 ]
 
 
+# ---------------------------------------------------------------------------
+# Label loading
+# ---------------------------------------------------------------------------
 def load_labels() -> dict[str, dict]:
     with open(SUBJ_INFO, newline="") as f:
         meta = {r["ID"].zfill(4): r for r in csv.DictReader(f)}
@@ -73,22 +83,22 @@ def load_labels() -> dict[str, dict]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Encode a split (single forward pass through the encoder)
+# ---------------------------------------------------------------------------
 def encode_split(split: str, model, device,
                  dataset=None,
                  max_subjects: int | None = None) -> tuple[np.ndarray, list[str]]:
     import torch
     from torch.utils.data import DataLoader
-    from data.beat_dataset import MeanBeatDatasetV4, collate_mean_beats_v4
-
-    ds     = dataset if dataset is not None else MeanBeatDatasetV4(split, SPLITS_PATH, PROCESSED_DIR)
+    from data.beat_dataset import MeanBeatDataset, collate_mean_beats
+    ds     = dataset if dataset is not None else MeanBeatDataset(split, SPLITS_PATH, PROCESSED_DIR)
     loader = DataLoader(ds, batch_size=64, shuffle=False,
-                        collate_fn=collate_mean_beats_v4, num_workers=0)
+                        collate_fn=collate_mean_beats, num_workers=0)
     all_z, all_ids = [], []
     for batch in loader:
-        z = model.encode(
-            batch["mean_ecg"].to(device), batch["std_ecg"].to(device),
-            batch["mean_bp"].to(device),  batch["std_bp"].to(device),
-            batch["hrv"].to(device))
+        z = model.encode(batch["mean_ecg"].to(device),
+                         batch["mean_bp"].to(device))
         all_z.append(z.cpu().numpy())
         all_ids.extend(batch["subject_id"])
         if max_subjects and sum(len(x) for x in all_z) >= max_subjects:
@@ -100,6 +110,9 @@ def encode_split(split: str, model, device,
     return Z, ids
 
 
+# ---------------------------------------------------------------------------
+# Probes
+# ---------------------------------------------------------------------------
 def _xy(Z, sids, labels, target):
     X, y = [], []
     for i, sid in enumerate(sids):
@@ -196,35 +209,40 @@ def run_probes(train_z, train_ids, val_z, val_ids,
                     try:    row["auc"] = round(float(roc_auc_score(ys, proba)), 4)
                     except: row["auc"] = float("nan")
                     print(f"    {target} {pname:>10}  {sname:>5}  "
-                          f"Acc={row['acc']:.3f}  AUC={row.get('auc', float('nan')):.3f}")
+                          f"Acc={row['acc']:.3f}  AUC={row['auc']:.3f}")
                 rows.append(row)
     return rows
 
 
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--smoke-test",  action="store_true")
-    ap.add_argument("--encode-only", action="store_true")
-    ap.add_argument("--probe-only",  action="store_true")
+    ap.add_argument("--encode-only", action="store_true",
+                    help="train + encode, skip probes (use with base env)")
+    ap.add_argument("--probe-only",  action="store_true",
+                    help="skip training, load saved latents, run probes (use with ml_gpu_env)")
     args = ap.parse_args()
 
     all_labels = load_labels()
 
     # ------------------------------------------------------------------
-    # --probe-only: load saved latents, run probes
+    # --probe-only: skip training, load saved latents, run probes
     # ------------------------------------------------------------------
     if args.probe_only:
         all_rows = []
         for cfg in CONFIGS:
             name     = cfg["name"]
             ckpt_dir = HERE / "checkpoints" / name
-            tz  = ckpt_dir / "train_latents.npy"
-            vz  = ckpt_dir / "val_latents.npy"
-            tez = ckpt_dir / "test_latents.npy"
-            ti  = ckpt_dir / "train_ids.json"
-            vi  = ckpt_dir / "val_ids.json"
-            tei = ckpt_dir / "test_ids.json"
+            tz = ckpt_dir / "train_latents.npy"
+            vz = ckpt_dir / "val_latents.npy"
+            tez= ckpt_dir / "test_latents.npy"
+            ti = ckpt_dir / "train_ids.json"
+            vi = ckpt_dir / "val_ids.json"
+            tei= ckpt_dir / "test_ids.json"
             if not (tz.exists() and vz.exists() and tez.exists()):
                 print(f"Skipping {name}: latents not found (run --encode-only first).",
                       flush=True)
@@ -241,7 +259,8 @@ def main():
             (ckpt_dir / "probe_results.json").write_text(json.dumps(rows, indent=2))
 
         if all_rows:
-            csv_path = HERE / "checkpoints" / "grid_results_v4.csv"
+            out_dir  = HERE / "checkpoints"
+            csv_path = out_dir / "grid_results.csv"
             fieldnames = ["config", "target", "probe", "split", "r2", "mae", "bmae", "acc", "auc"]
             with open(csv_path, "w", newline="") as f:
                 writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
@@ -252,24 +271,25 @@ def main():
         return
 
     # ------------------------------------------------------------------
-    # Training + encoding path
-    # ------------------------------------------------------------------
-    import torch
+    # Training + encoding path (requires PyTorch)
     from torch.utils.data import DataLoader
-    from data.beat_dataset import MeanBeatDatasetV4, collate_mean_beats_v4
-    from train_v4 import train_model, get_device
+    from data.beat_dataset import MeanBeatDataset, collate_mean_beats
+    from train_v2 import train_model, get_device
 
     device = get_device()
-    print(f"Device: {device}", flush=True)
 
     if args.smoke_test:
+        print("Device: {device}", flush=True)
         print("*** SMOKE TEST — results meaningless, checking for errors only ***",
               flush=True)
+    else:
+        print(f"Device: {device}", flush=True)
 
-    print("Preloading V4 mean+std beats …", flush=True)
-    train_ds = MeanBeatDatasetV4("train", SPLITS_PATH, PROCESSED_DIR)
-    val_ds   = MeanBeatDatasetV4("val",   SPLITS_PATH, PROCESSED_DIR)
-    test_ds  = MeanBeatDatasetV4("test",  SPLITS_PATH, PROCESSED_DIR)
+    # Preload datasets once -- shared across all configs
+    print("Preloading mean beats …", flush=True)
+    train_ds = MeanBeatDataset("train", SPLITS_PATH, PROCESSED_DIR)
+    val_ds   = MeanBeatDataset("val",   SPLITS_PATH, PROCESSED_DIR)
+    test_ds  = MeanBeatDataset("test",  SPLITS_PATH, PROCESSED_DIR)
     print("Datasets ready.\n", flush=True)
 
     all_rows: list[dict] = []
@@ -285,24 +305,25 @@ def main():
               f"lambda_bp={cfg['lambda_bp']})", flush=True)
         print(f"{'='*70}\n", flush=True)
 
-        epochs     = 1  if args.smoke_test else cfg["epochs"]
-        max_subj   = 10 if args.smoke_test else None
-        batch_size = 4  if args.smoke_test else 64
+        epochs     = 1   if args.smoke_test else cfg["epochs"]
+        max_subj   = 10  if args.smoke_test else None
+        batch_size = 4   if args.smoke_test else 64
 
         model_cfg = {k: cfg[k] for k in
                      ("latent_dim", "hidden_dim", "n_layers",
                       "omega_0", "lambda_bp", "dropout")}
 
         train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
-                                  collate_fn=collate_mean_beats_v4, num_workers=0)
+                                  collate_fn=collate_mean_beats, num_workers=0)
         val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False,
-                                  collate_fn=collate_mean_beats_v4, num_workers=0)
+                                  collate_fn=collate_mean_beats, num_workers=0)
 
         print("Training …", flush=True)
         model = train_model(model_cfg, train_loader, val_loader, device,
                             ckpt_dir, epochs=epochs)
         model.eval()
 
+        # Encode all three splits (< 1 second total)
         print("\nEncoding …", flush=True)
         train_z, train_ids = encode_split("train", model, device,
                                           dataset=train_ds, max_subjects=max_subj)
@@ -313,6 +334,7 @@ def main():
         print(f"  train {train_z.shape}  val {val_z.shape}  test {test_z.shape}",
               flush=True)
 
+        # Persist latents so --probe-only can reload them without retraining
         np.save(ckpt_dir / "train_latents.npy", train_z)
         np.save(ckpt_dir / "val_latents.npy",   val_z)
         np.save(ckpt_dir / "test_latents.npy",  test_z)
@@ -335,7 +357,9 @@ def main():
         print("Done.", flush=True)
         return
 
-    csv_path = HERE / "checkpoints" / "grid_results_v4.csv"
+    # Write master CSV
+    out_dir  = HERE / "checkpoints"
+    csv_path = out_dir / "grid_results.csv"
     fieldnames = ["config", "target", "probe", "split", "r2", "mae", "bmae", "acc", "auc"]
     with open(csv_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
@@ -344,16 +368,16 @@ def main():
             writer.writerow({col: row.get(col, "") for col in fieldnames})
     print(f"\nGrid results -> {csv_path}", flush=True)
 
+    # Summary table (val rows only, Ridge probe)
     print("\n" + "=" * 80)
-    print(f"{'CONFIG':<14} {'TARGET':<6} {'PROBE':<10}  R2       MAE     bMAE    AUC/Acc")
+    print(f"{'CONFIG':<12} {'TARGET':<6} {'PROBE':<10}  R2       MAE     bMAE    AUC/Acc")
     print("-" * 80)
-    for r in [r for r in all_rows if r.get("split") == "val"
-              and r.get("probe") in ("ridge", "logistic")]:
+    for r in [r for r in all_rows if r.get("split") == "val" and r.get("probe") in ("ridge", "logistic")]:
         if "r2" in r:
-            print(f"{r['config']:<14} {r['target']:<6} {r['probe']:<10}  "
+            print(f"{r['config']:<12} {r['target']:<6} {r['probe']:<10}  "
                   f"{r['r2']:.3f}    {r['mae']:.3f}   {r.get('bmae', r['mae']):.3f}")
         else:
-            print(f"{r['config']:<14} {r['target']:<6} {r['probe']:<10}  "
+            print(f"{r['config']:<12} {r['target']:<6} {r['probe']:<10}  "
                   f"{'':8}  {'':7}  {'':7}  "
                   f"Acc={r['acc']:.3f}  AUC={r.get('auc', float('nan')):.3f}")
     print("=" * 80)

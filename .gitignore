@@ -226,3 +226,6 @@ __pycache__/
 checkpoints/
 anaconda_projects/
 .vscode/
+
+# macOS
+.DS_Store

@@ -21,13 +21,13 @@ not claimed to be included.
 
 ## First-time setup
 
-Use Python 3.10 or later. From this folder:
+Use Python 3.10 or later. From the repository root (`ecg/`):
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -r requirements-portable.txt
+python -m pip install -r docs/requirements-portable.txt
 ```
 
 ## Open the report
@@ -58,8 +58,8 @@ time and disk space.
 After processing completes:
 
 ```bash
-python grid_search.py --encode-only
-python grid_search.py --probe-only
+python training/grid_search.py --encode-only
+python training/grid_search.py --probe-only
 ```
 
 Use validation results to select the final model before examining the test-set

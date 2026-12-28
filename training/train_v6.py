@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Train V5 encoder-decoder (ResNet-1D encoder + std waveforms + HRV features).
+"""Train V6: ResNet-1D encoder + std waveforms + 7 HRV features (adds LF/HF/ratio).
 
-Same inputs as V4 but encoder uses residual connections for deeper feature
-extraction without vanishing gradients (4 stages: 32→64→128→256 channels).
+Extends V5 by adding three frequency-domain HRV features to the scalar inputs:
+  log(LF power), log(HF power), LF/HF ratio  (autonomic bands: 0.04–0.4 Hz)
+giving a total of 7 HRV features (up from 4). The encoder architecture is
+identical to V5 (ResNet-1D, 4 stages 32→64→128→256), only the HRV fusion
+head changes shape (256+7 instead of 256+4).
 
 Usage:
-    python train_v5.py                        # defaults (500 epochs)
-    python train_v5.py --resume checkpoints/base_v5/last.pt
+    python training/train_v6.py                        # defaults (500 epochs)
+    python training/train_v6.py --resume checkpoints/base_v6/last.pt
 
-Outputs (all under --ckpt-dir, default checkpoints/base_v5/):
+Outputs (all under --ckpt-dir, default checkpoints/base_v6/):
     best.pt                       checkpoint at lowest validation ECG loss
     last.pt                       final checkpoint
     loss_log.json                 train/val losses at every val checkpoint
@@ -28,15 +31,16 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[1]  # repo root (this script lives in training/)
 sys.path.insert(0, str(HERE))
 
-from data.beat_dataset import MeanBeatDatasetV4, collate_mean_beats_v4
+from data.beat_dataset import (MeanBeatDatasetV4, N_HRV_SPECTRAL,
+                                collate_mean_beats_v4)
 from models import AutoEncoderDecoderV5
 
 SPLITS_PATH   = HERE / "data" / "processed" / "splits.json"
 PROCESSED_DIR = HERE / "data" / "processed"
-CKPT_DIR      = HERE / "checkpoints" / "base_v5"
+CKPT_DIR      = HERE / "checkpoints" / "base_v6"
 
 DEFAULT_EPOCHS     = 500
 DEFAULT_BATCH_SIZE = 64
@@ -61,8 +65,8 @@ def get_device() -> torch.device:
 def make_loaders(batch_size: int,
                  splits_path: Path = SPLITS_PATH,
                  processed_dir: Path = PROCESSED_DIR):
-    train_ds = MeanBeatDatasetV4("train", splits_path, processed_dir)
-    val_ds   = MeanBeatDatasetV4("val",   splits_path, processed_dir)
+    train_ds = MeanBeatDatasetV4("train", splits_path, processed_dir, spectral=True)
+    val_ds   = MeanBeatDatasetV4("val",   splits_path, processed_dir, spectral=True)
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
                               collate_fn=collate_mean_beats_v4, num_workers=0)
     val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False,
@@ -117,7 +121,7 @@ def save_checkpoint(path, model, epoch, train_loss, val_ecg, cfg):
         "val_ecg":     val_ecg,
         "model_state": model.state_dict(),
         "config":      cfg,
-        "version":     "v5",
+        "version":     "v6",
     }, path)
 
 
@@ -128,7 +132,7 @@ def train_model(cfg, train_loader, val_loader, device, ckpt_dir, *,
 
     model = AutoEncoderDecoderV5(**cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"Model (V5): {n_params:,} parameters", flush=True)
+    print(f"Model (V6 = ResNet-1D + 7 HRV): {n_params:,} parameters", flush=True)
 
     optimizer = torch.optim.Adam([
         {"params": model.encoder.parameters(), "lr": lr},
@@ -188,8 +192,8 @@ def train_model(cfg, train_loader, val_loader, device, ckpt_dir, *,
     model.load_state_dict(best_ckpt["model_state"])
     model.eval()
 
-    val_ds  = MeanBeatDatasetV4("val",  SPLITS_PATH, PROCESSED_DIR)
-    test_ds = MeanBeatDatasetV4("test", SPLITS_PATH, PROCESSED_DIR)
+    val_ds  = MeanBeatDatasetV4("val",  SPLITS_PATH, PROCESSED_DIR, spectral=True)
+    test_ds = MeanBeatDatasetV4("test", SPLITS_PATH, PROCESSED_DIR, spectral=True)
     val_loader_enc  = DataLoader(val_ds,  batch_size=64, shuffle=False,
                                  collate_fn=collate_mean_beats_v4, num_workers=0)
     test_loader_enc = DataLoader(test_ds, batch_size=64, shuffle=False,
@@ -255,6 +259,7 @@ def main():
         omega_0    = args.omega_0,
         lambda_bp  = args.lambda_bp,
         dropout    = args.dropout,
+        n_hrv      = N_HRV_SPECTRAL,  # 7: 4 time-domain + 3 frequency-domain
     )
     train_model(cfg, train_loader, val_loader, device, args.ckpt_dir,
                 epochs=args.epochs, lr=args.lr, val_every=args.val_every,
